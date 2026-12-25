@@ -1,14 +1,5 @@
-"""
-SOC Copilot -- SOC Analyst Dashboard (Phase 1).
+"""SOC Copilot dashboard. Read-only: run `python main.py` first.
 
-Strictly a visualization / investigation layer over the finalized,
-already-trained production pipeline. This file NEVER trains, retrains,
-fits, or recalculates any model, scaler, or calibrator, and never
-imports the retired original Isolation Forest
-(models/isolation_forest_model.py). It only reads the output files
-already produced by ``python main.py``.
-
-Run with:
     streamlit run dashboard/app.py
 """
 
@@ -18,20 +9,27 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from components import charts
-from utils import data_loader as dl
-from utils import explainability as expl
-from utils.feature_labels import friendly_feature_label
-from utils.severity import (
-    add_severity_column,
-    decision_badge_html,
-    priority_rank,
-    severity_badge_html,
-    severity_emoji_label,
-    triage_status,
-)
+import charts
+import data as dl
+import explain as expl
+from soc_copilot import config
+from soc_copilot.severity import assign_severity
+
+SEVERITY_COLORS = {"CRITICAL": "#ff3b5c", "HIGH": "#ff9f1c", "MEDIUM": "#ffd23f",
+                   "LOW": "#4dd4ac", "NONE": "#8a94a6"}
+SEVERITY_EMOJI = {"CRITICAL": "\U0001F534", "HIGH": "\U0001F7E0", "MEDIUM": "\U0001F7E1",
+                  "LOW": "\U0001F7E2", "NONE": "\u26AA"}
+PRIORITY = {"CRITICAL": 1, "HIGH": 2, "MEDIUM": 3, "LOW": 4, "NONE": 5}
+STATUS = {"CRITICAL": "Needs Investigation", "HIGH": "Needs Investigation",
+          "MEDIUM": "Monitor", "LOW": "Monitor", "NONE": "No Action Needed"}
+
+
+def badge(text: str, color: str) -> str:
+    return (f'<span style="background-color:{color}22;color:{color};border:1px solid {color};'
+            f'padding:2px 10px;border-radius:12px;font-weight:700;font-size:0.78rem;">{text}</span>')
+
 
 st.set_page_config(
     page_title="SOC Copilot",
@@ -42,14 +40,12 @@ st.set_page_config(
 
 
 def load_css() -> None:
-    css_path = Path(__file__).resolve().parent / "assets" / "style.css"
+    css_path = Path(__file__).resolve().parent / "style.css"
     if css_path.exists():
         st.markdown(f"<style>{css_path.read_text()}</style>", unsafe_allow_html=True)
 
 
 load_css()
-
-PRODUCTION_THRESHOLD = 0.323459
 
 PAGES = ["SOC Overview", "Alerts", "Alert Investigation", "Analytics", "Model & System Evidence"]
 if "nav_page" not in st.session_state:
@@ -92,20 +88,24 @@ page = st.session_state["nav_page"]
 st.sidebar.markdown("---")
 st.sidebar.markdown("**Filters**")
 
-status = dl.file_status()
-master_df = dl.build_master_table()
+master_df = dl.master_table()
 
 if master_df is not None:
-    master_df = add_severity_column(master_df, "fusion_score")
+    is_alert = master_df["fusion_prediction"] == "Anomaly"
+    master_df["severity"] = "NONE"
+    master_df.loc[is_alert, "severity"] = assign_severity(
+        master_df.loc[is_alert, "fusion_score"], master_df.loc[is_alert, "BlockId"])
 
     severity_filter = st.sidebar.multiselect(
-        "Severity", ["CRITICAL", "HIGH", "MEDIUM", "LOW"], default=["CRITICAL", "HIGH", "MEDIUM", "LOW"]
+        "Severity",
+        ["CRITICAL", "HIGH", "MEDIUM", "LOW", "NONE"],
+        default=["CRITICAL", "HIGH", "MEDIUM", "LOW", "NONE"],
     )
     decision_filter = st.sidebar.multiselect(
         "ML Decision", ["Anomaly", "Normal"], default=["Anomaly", "Normal"]
     )
     score_range = st.sidebar.slider("Fusion score range", 0.0, 1.0, (0.0, 1.0), step=0.01)
-    block_search = st.sidebar.text_input("Block ID search", placeholder="blk_-...")
+    block_search = st.sidebar.text_input("Block ID search", placeholder="blk_-...").strip()
     max_alerts = st.sidebar.slider("Max alerts displayed", 10, 2000, 200, step=10)
 
     filtered_df = master_df[
@@ -135,14 +135,11 @@ def page_soc_overview() -> None:
     if master_df is None:
         missing_file_banner(
             "Required prediction output not found "
-            f"(<code>{dl.FUSION_PREDICTIONS_FILE.name}</code>). Run <code>python main.py</code> first."
+            f"(<code>{config.PREDICTIONS.name}</code>). Run <code>python main.py</code> first."
         )
         return
 
-    # SOC Overview KPIs reflect the trained model's actual scored output
-    # (fusion_predictions.csv via master_df), NOT ground-truth labels.
-    # This keeps Normal/Anomalous counts consistent with the severity bar,
-    # pie chart, and Alerts queue, which all read from fusion_prediction.
+    # Counts come from the model's predictions, not from the ground-truth labels.
     total = len(master_df)
     normal = int((master_df["fusion_prediction"] == "Normal").sum())
     anomaly = int((master_df["fusion_prediction"] == "Anomaly").sum())
@@ -178,27 +175,18 @@ def page_soc_overview() -> None:
         st.caption(f"Anomaly rate: **{anomaly_rate:.2f}%** of all scored blocks.")
 
     st.markdown('<div class="section-header">Severity &amp; Trend</div>', unsafe_allow_html=True)
+    st.caption(
+        "Severity is a triage rank among alerts, not a probability: the top 1% of fusion scores are "
+        "Critical, the next 4% High, the next 15% Medium and the rest Low."
+    )
     trend_cols = st.columns(2)
     trend_cols[0].plotly_chart(charts.severity_distribution_bar(master_df), use_container_width=True)
 
-    first_seen_df = dl.get_block_first_seen_all()
-    if first_seen_df is not None:
-        merged = (
-            master_df[["BlockId", "fusion_prediction"]]
-            .merge(first_seen_df, on="BlockId", how="inner")
-            .dropna(subset=["first_seen"])
-        )
-        if not merged.empty:
-            merged["bucket"] = merged["first_seen"].dt.floor("h")
-            trend = merged.groupby(["bucket", "fusion_prediction"]).size().unstack(fill_value=0).reset_index()
-            trend_cols[1].plotly_chart(charts.anomaly_trend_line(trend), use_container_width=True)
-        else:
-            trend_cols[1].info("No parseable timestamps were found to build a trend chart.")
-    else:
-        trend_cols[1].info(
-            "Anomaly trend requires the parsed-log index (built automatically the first time "
-            "Alerts or Alert Investigation is opened)."
-        )
+    merged = master_df[["fusion_prediction", "first_seen"]].dropna().copy()
+    if not merged.empty:
+        merged["bucket"] = merged["first_seen"].dt.floor("h")
+        trend = merged.groupby(["bucket", "fusion_prediction"]).size().unstack(fill_value=0).reset_index()
+        trend_cols[1].plotly_chart(charts.anomaly_trend_line(trend), use_container_width=True)
 
     st.markdown('<div class="section-header">Alert Distribution</div>', unsafe_allow_html=True)
     dist_cols = st.columns(2)
@@ -209,14 +197,14 @@ def page_soc_overview() -> None:
     )
 
     score_cols = st.columns(2)
-    if "autoencoder_anomaly_score" in master_df.columns:
+    if "ae_score" in master_df.columns:
         score_cols[0].plotly_chart(
-            charts.score_histogram(master_df, "autoencoder_anomaly_score", "AE Score Distribution", "#5aa9ff"),
+            charts.score_histogram(master_df, "ae_score", "AE Score Distribution", "#5aa9ff"),
             use_container_width=True,
         )
-    if "if_v2_anomaly_score" in master_df.columns:
+    if "if_score" in master_df.columns:
         score_cols[1].plotly_chart(
-            charts.score_histogram(master_df, "if_v2_anomaly_score", "IF-v2 Score Distribution", "#ff9f1c"),
+            charts.score_histogram(master_df, "if_score", "Isolation Forest Score Distribution", "#ff9f1c"),
             use_container_width=True,
         )
 
@@ -235,41 +223,29 @@ def page_alerts() -> None:
     working_df = filtered_df
 
     with st.expander("Advanced filters (Event ID, first-seen time range)"):
-        template_map = dl.load_event_template_map()
-        if template_map:
-            event_options = sorted(template_map.keys(), key=lambda e: int(e[1:]) if e[1:].isdigit() else 0)
-            event_filter = st.multiselect("Block contains Event ID", event_options)
-            if event_filter:
-                mask = pd.Series(False, index=working_df.index)
-                for eid in event_filter:
-                    col_name = f"tmpl_{eid}_count"
-                    if col_name in working_df.columns:
-                        mask = mask | (working_df[col_name] > 0)
-                working_df = working_df[mask]
-        else:
-            st.caption("Event ID filter requires the parsed-log index (built automatically on first use).")
+        template_map = dl.template_map()
+        event_options = sorted(template_map, key=lambda e: int(e[1:]))
+        event_filter = st.multiselect("Block contains Event ID", event_options)
+        if event_filter:
+            columns = [f"tmpl_{e}_count" for e in event_filter if f"tmpl_{e}_count" in working_df.columns]
+            working_df = working_df[(working_df[columns] > 0).any(axis=1)]
 
-        first_seen_df = dl.get_block_first_seen_all()
-        if first_seen_df is not None:
-            working_df = working_df.merge(first_seen_df, on="BlockId", how="left")
-            valid_dates = working_df["first_seen"].dropna()
-            if not valid_dates.empty:
-                min_d, max_d = valid_dates.min().to_pydatetime(), valid_dates.max().to_pydatetime()
-                if min_d < max_d:
-                    date_range = st.slider(
-                        "First-seen time range", min_value=min_d, max_value=max_d, value=(min_d, max_d)
-                    )
-                    working_df = working_df[
-                        working_df["first_seen"].isna()
-                        | working_df["first_seen"].between(date_range[0], date_range[1])
-                    ]
-        else:
-            st.caption("Date/time filter requires the parsed-log index (built automatically on first use).")
+        valid_dates = working_df["first_seen"].dropna()
+        if not valid_dates.empty:
+            min_d, max_d = valid_dates.min().to_pydatetime(), valid_dates.max().to_pydatetime()
+            if min_d < max_d:
+                date_range = st.slider(
+                    "First-seen time range", min_value=min_d, max_value=max_d, value=(min_d, max_d)
+                )
+                working_df = working_df[
+                    working_df["first_seen"].isna()
+                    | working_df["first_seen"].between(date_range[0], date_range[1])
+                ]
 
     working_df = working_df.copy()
-    working_df["Priority"] = working_df["severity"].map(priority_rank)
-    working_df["Status"] = working_df["severity"].map(triage_status)
-    working_df["SeverityDisplay"] = working_df["severity"].map(severity_emoji_label)
+    working_df["Priority"] = working_df["severity"].map(PRIORITY)
+    working_df["Status"] = working_df["severity"].map(STATUS)
+    working_df["SeverityDisplay"] = working_df["severity"].map(lambda v: f"{SEVERITY_EMOJI[v]} {v}")
     working_df = working_df.sort_values(["Priority", "fusion_score"], ascending=[True, False])
 
     rename_map = {
@@ -328,7 +304,7 @@ def page_alert_investigation() -> None:
 
     selected_block = st.session_state.get("selected_block")
     with st.expander("Change Block ID", expanded=not selected_block):
-        manual = st.text_input("Block ID", value=selected_block or "", placeholder="blk_-...")
+        manual = st.text_input("Block ID", value=selected_block or "", placeholder="blk_-...").strip()
         if manual:
             selected_block = manual
             st.session_state["selected_block"] = manual
@@ -343,51 +319,61 @@ def page_alert_investigation() -> None:
         return
     row = row_match.iloc[0]
 
-    ae_score = row.get("autoencoder_anomaly_score", 0)
-    if_score = row.get("if_v2_anomaly_score", 0)
+    ae_score = row.get("ae_score", 0)
+    if_score = row.get("if_score", 0)
     fusion_score = row.get("fusion_score", 0)
     fusion_prediction = row.get("fusion_prediction")
     severity = row.get("severity")
-    template_map = dl.load_event_template_map()
+    production_threshold = dl.results().get("fusion", {}).get("threshold")
+    template_map = dl.template_map()
 
-    block_logs = dl.get_block_raw_logs(selected_block) if status["parsed_logs"] else None
-    first_seen_display = None
-    if block_logs is not None and not block_logs.empty:
-        parsed_ts = pd.to_datetime(block_logs["Timestamp"], format="%y%m%d%H%M%S", errors="coerce")
-        if parsed_ts.notna().any():
-            first_seen_display = parsed_ts.min()
+    block_logs = dl.block_logs(selected_block)
+    first_seen_display = row["first_seen"]
 
     # -- A. Alert Summary ---------------------------------------------------
     st.markdown('<div class="section-header">A. Alert Summary</div>', unsafe_allow_html=True)
     s1, s2, s3, s4 = st.columns(4)
     s1.markdown(f"**Block ID**  \n`{selected_block}`")
-    s1.markdown(f"**ML Decision:** {decision_badge_html(fusion_prediction)}", unsafe_allow_html=True)
-    s2.markdown(f"**SOC Severity:** {severity_badge_html(severity)}", unsafe_allow_html=True)
+    decision_color = "#ff3b5c" if fusion_prediction == "Anomaly" else "#4dd4ac"
+    s1.markdown(f"**ML Decision:** {badge(str(fusion_prediction).upper(), decision_color)}", unsafe_allow_html=True)
+    s2.markdown(f"**SOC Severity:** {badge(severity, SEVERITY_COLORS[severity])}", unsafe_allow_html=True)
     if first_seen_display is not None:
         s2.markdown(f"**Timestamp (first seen):**  \n{first_seen_display}")
     s3.metric("Fusion Score", f"{fusion_score:.6f}")
-    s4.metric("Production Threshold", f"{PRODUCTION_THRESHOLD}")
+    s4.metric(
+        "Production Threshold",
+        f"{production_threshold:.6f}" if production_threshold is not None else "N/A",
+    )
 
     # -- B. Why Was This Block Flagged? --------------------------------------
-    ae_explanation = expl.explain_autoencoder(selected_block)
-    ifv2_explanation = expl.explain_isolation_forest_v2(selected_block)
-    top_ae_feature = expl.top_positive_contributor_label(ae_explanation, template_map)
-    top_ifv2_feature = expl.top_positive_contributor_label(ifv2_explanation, template_map)
+    ae_explanation = expl.autoencoder(selected_block)
+    iforest_explanation = expl.isolation_forest(selected_block)
+    top_ae_feature = expl.top_contributor(ae_explanation, template_map)
+    top_iforest_feature = expl.top_contributor(iforest_explanation, template_map)
 
     st.markdown('<div class="section-header">B. Why Was This Block Flagged?</div>', unsafe_allow_html=True)
-    relation = "at or above" if fusion_score >= PRODUCTION_THRESHOLD else "below"
+    if production_threshold is not None:
+        relation = "at or above" if fusion_score >= production_threshold else "below"
+        threshold_sentence = (
+            f"Its fusion score of <b>{fusion_score:.4f}</b> is {relation} the production "
+            f"threshold of <b>{production_threshold:.6f}</b>."
+        )
+    else:
+        threshold_sentence = (
+            f"Its fusion score is <b>{fusion_score:.4f}</b>; the frozen production "
+            "threshold is unavailable, so the decision cannot be re-derived in the dashboard."
+        )
     narrative = [
         f"Block <b>{selected_block}</b> was classified as <b>{fusion_prediction}</b> "
-        f"(SOC severity <b>{severity}</b>). Its fusion score of <b>{fusion_score:.4f}</b> is "
-        f"{relation} the production threshold of <b>{PRODUCTION_THRESHOLD}</b>.",
+        f"(SOC severity <b>{severity}</b>). {threshold_sentence}",
         f"The Autoencoder identified deviation from learned normal behaviour (score {ae_score:.4f}), "
-        f"while IF-v2 identified statistical isolation in its selected feature space "
+        f"while Isolation Forest identified statistical isolation in its selected feature space "
         f"(score {if_score:.4f}).",
     ]
     if top_ae_feature:
         narrative.append(f"The Autoencoder's strongest evidence came from <b>{top_ae_feature}</b>.")
-    if top_ifv2_feature:
-        narrative.append(f"IF-v2's strongest evidence came from <b>{top_ifv2_feature}</b>.")
+    if top_iforest_feature:
+        narrative.append(f"Isolation Forest's strongest evidence came from <b>{top_iforest_feature}</b>.")
     st.markdown(f'<div class="evidence-box">{" ".join(narrative)}</div>', unsafe_allow_html=True)
     st.caption(
         "Model explanations describe feature contribution to anomaly evidence; they do not prove root cause."
@@ -397,7 +383,7 @@ def page_alert_investigation() -> None:
     st.markdown('<div class="section-header">C. Model Evidence</div>', unsafe_allow_html=True)
     ev_cols = st.columns(3)
     ev_cols[0].metric("Autoencoder Score", f"{ae_score:.6g}")
-    ev_cols[1].metric("IF-v2 Score", f"{if_score:.6f}")
+    ev_cols[1].metric("Isolation Forest Score", f"{if_score:.6f}")
     ev_cols[2].metric("Fusion Score", f"{fusion_score:.6f}")
 
     # -- D. SHAP Explainability -----------------------------------------------
@@ -408,7 +394,7 @@ def page_alert_investigation() -> None:
     )
 
     def _shap_feature_table(explanation) -> pd.DataFrame:
-        labels = [friendly_feature_label(f, template_map) for f in explanation["feature_names"]]
+        labels = [dl.feature_label(f, template_map) for f in explanation["feature_names"]]
         df = pd.DataFrame(
             {
                 "Feature": labels,
@@ -418,10 +404,10 @@ def page_alert_investigation() -> None:
         )
         return df.reindex(df["SHAP Contribution"].abs().sort_values(ascending=False).index).head(10).reset_index(drop=True)
 
-    shap_tabs = st.tabs(["Autoencoder", "IF-v2"])
+    shap_tabs = st.tabs(["Autoencoder", "Isolation Forest"])
     with shap_tabs[0]:
         if ae_explanation is not None:
-            ae_labels = [friendly_feature_label(f, template_map) for f in ae_explanation["feature_names"]]
+            ae_labels = [dl.feature_label(f, template_map) for f in ae_explanation["feature_names"]]
             c1, c2 = st.columns(2)
             c1.plotly_chart(
                 charts.shap_contribution_bar(ae_labels, ae_explanation["shap_values"], "Autoencoder -- Top Contributors"),
@@ -439,44 +425,27 @@ def page_alert_investigation() -> None:
             st.info("Autoencoder SHAP explanation unavailable (model, metadata, or feature file not found).")
 
     with shap_tabs[1]:
-        if ifv2_explanation is not None:
-            ifv2_labels = [friendly_feature_label(f, template_map) for f in ifv2_explanation["feature_names"]]
+        if iforest_explanation is not None:
+            iforest_labels = [dl.feature_label(f, template_map) for f in iforest_explanation["feature_names"]]
             c1, c2 = st.columns(2)
             c1.plotly_chart(
-                charts.shap_contribution_bar(ifv2_labels, ifv2_explanation["shap_values"], "IF-v2 -- Top Contributors"),
+                charts.shap_contribution_bar(iforest_labels, iforest_explanation["shap_values"], "Isolation Forest -- Top Contributors"),
                 use_container_width=True,
             )
             c2.plotly_chart(
                 charts.shap_waterfall(
-                    ifv2_labels, ifv2_explanation["shap_values"], ifv2_explanation["base_value"],
-                    ifv2_explanation["predicted_value"], "IF-v2 -- Waterfall",
+                    iforest_labels, iforest_explanation["shap_values"], iforest_explanation["base_value"],
+                    iforest_explanation["predicted_value"], "Isolation Forest -- Waterfall",
                 ),
                 use_container_width=True,
             )
-            st.dataframe(_shap_feature_table(ifv2_explanation), use_container_width=True, hide_index=True)
+            st.dataframe(_shap_feature_table(iforest_explanation), use_container_width=True, hide_index=True)
         else:
-            st.info("IF-v2 SHAP explanation unavailable (model bundle or feature scaler not found).")
+            st.info("Isolation Forest SHAP explanation unavailable (model bundle or feature scaler not found).")
 
-    # -- E. Drain3 Feature Mapping --------------------------------------------
-    st.markdown('<div class="section-header">E. Drain3 Feature Mapping</div>', unsafe_allow_html=True)
-    mapping_df = expl.drain3_mapping_table(ae_explanation, ifv2_explanation, template_map)
-    if mapping_df.empty:
-        st.caption("No template-frequency features appear among this block's top SHAP contributors.")
-    else:
-        st.dataframe(mapping_df, use_container_width=True, hide_index=True)
-
-    # -- F. Behavioural Features -----------------------------------------------
-    st.markdown('<div class="section-header">F. Behavioural Features</div>', unsafe_allow_html=True)
-    NON_FEATURE_COLS = {
-        "BlockId", "Label", "severity", "fusion_score", "fusion_prediction",
-        "autoencoder_anomaly_score", "autoencoder_prediction", "autoencoder_reconstruction_error",
-        "autoencoder_calibrated_score", "if_v2_anomaly_score", "if_v2_prediction",
-        "if_v2_calibrated_score",
-    }
-    if ae_explanation is not None:
-        feature_cols = [c for c in ae_explanation["feature_names"] if c in row.index]
-    else:
-        feature_cols = [c for c in row.index if c not in NON_FEATURE_COLS]
+    # -- E. Behavioural Features -----------------------------------------------
+    st.markdown('<div class="section-header">E. Behavioural Features</div>', unsafe_allow_html=True)
+    feature_cols = [c for c in dl.features().columns if c != "BlockId"]
 
     if feature_cols:
         feat_cols = st.columns(4)
@@ -484,7 +453,7 @@ def page_alert_investigation() -> None:
             value = row[col_name]
             display = f"{value:,.2f}" if isinstance(value, float) else str(value)
             feat_cols[i % 4].markdown(
-                f'<div class="kpi-card"><div class="kpi-label">{friendly_feature_label(col_name, template_map)}</div>'
+                f'<div class="kpi-card"><div class="kpi-label">{dl.feature_label(col_name, template_map)}</div>'
                 f'<div class="kpi-value">{display}</div></div>',
                 unsafe_allow_html=True,
             )
@@ -494,14 +463,14 @@ def page_alert_investigation() -> None:
     with st.expander("View all features as a table"):
         all_df = pd.DataFrame(
             {
-                "Feature": [friendly_feature_label(c, template_map) for c in feature_cols],
+                "Feature": [dl.feature_label(c, template_map) for c in feature_cols],
                 "Value": [float(row[c]) if c in row and pd.notna(row[c]) else None for c in feature_cols],
             }
         )
         st.dataframe(all_df, use_container_width=True, hide_index=True, height=320)
 
-    # -- G. Block Event-Template Analysis ---------------------------------------
-    st.markdown('<div class="section-header">G. Block Event-Template Analysis</div>', unsafe_allow_html=True)
+    # -- E. Block Event-Template Analysis ---------------------------------------
+    st.markdown('<div class="section-header">F. Block Event-Template Analysis</div>', unsafe_allow_html=True)
     if block_logs is None or block_logs.empty:
         missing_file_banner("No parsed log records could be mapped to this Block ID.")
     else:
@@ -521,18 +490,17 @@ def page_alert_investigation() -> None:
             hide_index=True,
         )
 
-    # -- H. Block Activity Timeline ------------------------------------------
-    st.markdown('<div class="section-header">H. Block Activity Timeline</div>', unsafe_allow_html=True)
+    # -- F. Block Activity Timeline ------------------------------------------
+    st.markdown('<div class="section-header">G. Block Activity Timeline</div>', unsafe_allow_html=True)
     if block_logs is None or block_logs.empty:
         missing_file_banner("No parsed log records available to build a timeline for this Block ID.")
     else:
-        timeline_df = dl.attach_timeline_columns(block_logs)
-        st.plotly_chart(charts.block_activity_timeline(timeline_df), use_container_width=True)
+        st.plotly_chart(charts.block_activity_timeline(block_logs), use_container_width=True)
 
-    # -- I. Supporting Log Evidence -------------------------------------------
-    st.markdown('<div class="section-header">I. Supporting Log Evidence</div>', unsafe_allow_html=True)
-    if not status["parsed_logs"]:
-        missing_file_banner(f"Parsed logs file not found (<code>{dl.PARSED_LOGS_FILE.name}</code>).")
+    # -- G. Supporting Log Evidence -------------------------------------------
+    st.markdown('<div class="section-header">H. Supporting Log Evidence</div>', unsafe_allow_html=True)
+    if not config.PARSED_LOGS.exists():
+        missing_file_banner("Parsed logs not found. Run <code>python main.py</code>.")
     elif block_logs is None or block_logs.empty:
         st.info("No parsed log records could be mapped to this Block ID.")
     else:
@@ -560,7 +528,7 @@ def page_analytics() -> None:
 
     c1, c2 = st.columns(2)
     c1.plotly_chart(charts.top_suspicious_bar(master_df, n=15), use_container_width=True)
-    if {"autoencoder_anomaly_score", "if_v2_anomaly_score"}.issubset(view_df.columns):
+    if {"ae_score", "if_score"}.issubset(view_df.columns):
         c2.plotly_chart(charts.scatter_if_vs_ae(view_df.sample(min(len(view_df), 20000))), use_container_width=True)
 
     st.markdown('<div class="section-header">Behavioural Analysis</div>', unsafe_allow_html=True)
@@ -604,131 +572,37 @@ def page_analytics() -> None:
 
 def page_model_system_evidence() -> None:
     st.markdown('<div class="section-header">Model &amp; System Evidence</div>', unsafe_allow_html=True)
-    st.caption("Architecture, validated performance, and configuration -- for mentor/viva/research review.")
+    report = dl.results()
+    if not report:
+        missing_file_banner("No results yet. Run <code>python main.py</code> first.")
+        return
 
-    fusion_config = dl.load_fusion_config()
-    ifv2_meta = dl.load_ifv2_model_metadata()
+    st.markdown('<div class="section-header">Performance on the test split</div>', unsafe_allow_html=True)
+    names = {"isolation_forest": "Isolation Forest", "autoencoder": "Autoencoder",
+             "fusion": "Fusion (final decision)", "rule_without_ml": "Rule without ML (baseline)"}
+    keys = ["accuracy", "precision", "recall", "f1", "false_positive_rate", "roc_auc", "pr_auc"]
+    st.dataframe(pd.DataFrame(
+        [{"Method": label, **{k: report["test"][name].get(k) for k in keys}} for name, label in names.items()]
+    ), use_container_width=True, hide_index=True)
+    st.caption("The baseline flags any mix of event templates never seen in normal training blocks. "
+               "It scores close to the models: HDFS anomalies are easy to separate.")
 
-    st.markdown('<div class="section-header">Architecture</div>', unsafe_allow_html=True)
-    pipeline_cols = st.columns(4)
-    steps = [
-        "IF + AE", "Fusion", "Severity", "SHAP",
-    ]
-    for col, step in zip(pipeline_cols, steps):
-        col.markdown(f'<div class="pipeline-step">{step}</div>', unsafe_allow_html=True)
+    st.markdown('<div class="section-header">Confusion matrices (test split)</div>', unsafe_allow_html=True)
+    for col, name in zip(st.columns(3), ["isolation_forest", "autoencoder", "fusion"]):
+        col.plotly_chart(charts.confusion_matrix_heatmap(report["test"][name]["confusion_matrix"],
+                                                         title=names[name]), use_container_width=True)
 
-    st.markdown('<div class="section-header">Performance (test set, ablation view)</div>', unsafe_allow_html=True)
-    ae_eval = dl.load_autoencoder_evaluation()
-    ifv2_report = dl.load_ifv2_report()
-    fusion_eval = dl.load_fusion_evaluation()
-
-    def metrics_block(title, eval_dict, metrics_source):
-        st.markdown(f"**{title}**")
-        if eval_dict is None:
-            missing_file_banner("Evaluation report not found for this model.")
-            return
-        m_cols = st.columns(6)
-        keys = ["accuracy", "precision", "recall", "f1_score", "roc_auc", "pr_auc"]
-        for col, key in zip(m_cols, keys):
-            value = eval_dict.get(key) if metrics_source == "flat" else eval_dict.get("if_v2_test_metrics_uncalibrated", {}).get(key)
-            col.metric(key.replace("_", " ").upper(), f"{value:.4f}" if isinstance(value, (int, float)) else "N/A")
-
-    metrics_block("Autoencoder only", ae_eval, "flat")
-    metrics_block("IF-v2 only", ifv2_report, "nested")
-    metrics_block("Fusion (final production decision)", fusion_eval, "flat")
-
-    if fusion_eval:
-        cm = fusion_eval.get("confusion_matrix", [[0, 0], [0, 0]])
-        tn, fp = cm[0]
-        fn, tp = cm[1]
-        fpr = fp / (fp + tn) if (fp + tn) else None
-        fp_cols = st.columns(5)
-        for col, (label, value) in zip(
-            fp_cols,
-            [
-                ("False Positives", fp), ("False Negatives", fn),
-                ("True Positives", tp), ("True Negatives", tn),
-                ("False Positive Rate", f"{fpr:.4%}" if fpr is not None else "N/A"),
-            ],
-        ):
-            col.markdown(
-                f'<div class="kpi-card"><div class="kpi-label">{label}</div>'
-                f'<div class="kpi-value">{value}</div></div>',
-                unsafe_allow_html=True,
-            )
-        st.caption(
-            f"Evaluated on the untouched test set only ({fusion_eval.get('evaluated_blocks', 'N/A'):,} blocks) "
-            "-- never on training or validation blocks."
-        )
-
-    st.markdown('<div class="section-header">Confusion Matrices (test set)</div>', unsafe_allow_html=True)
-    cm_cols = st.columns(3)
-    if ae_eval and ae_eval.get("confusion_matrix"):
-        cm_cols[0].plotly_chart(charts.confusion_matrix_heatmap(ae_eval["confusion_matrix"], title="Autoencoder"), use_container_width=True)
-    if ifv2_report and ifv2_report.get("if_v2_test_metrics_uncalibrated", {}).get("confusion_matrix"):
-        cm_cols[1].plotly_chart(
-            charts.confusion_matrix_heatmap(ifv2_report["if_v2_test_metrics_uncalibrated"]["confusion_matrix"], title="IF-v2"),
-            use_container_width=True,
-        )
-    if fusion_eval and fusion_eval.get("confusion_matrix"):
-        cm_cols[2].plotly_chart(charts.confusion_matrix_heatmap(fusion_eval["confusion_matrix"], title="Fusion"), use_container_width=True)
-
-    st.markdown('<div class="section-header">System Status</div>', unsafe_allow_html=True)
-    checklist = [
-        ("Log Collection", status.get("labels", False)),
-        ("Drain3 Parsing", status.get("parsed_logs", False)),
-        ("Feature Extraction", status.get("features", False)),
-        ("IF-v2", status.get("isolation_forest_v2_predictions", False)),
-        ("Autoencoder", status.get("autoencoder_predictions", False)),
-        ("Fusion", status.get("fusion_predictions", False)),
-        ("Severity (display layer)", status.get("fusion_predictions", False)),
-        ("SHAP (on-demand)", status.get("feature_scaler", False)),
-        ("Dashboard", True),
-    ]
-    check_cols = st.columns(3)
-    for i, (label, ok) in enumerate(checklist):
-        mark = "\u2705" if ok else "\u274c"
-        check_cols[i % 3].markdown(f"{mark} {label}")
-
-    summary = dl.get_dataset_summary()
-    stat_cols = st.columns(4)
-    stat_defs = [
-        ("HDFS Log Lines", summary.get("total_log_lines")),
-        ("Drain3 Templates", summary.get("unique_templates")),
-        ("Feature Count", summary.get("total_feature_columns")),
-        (
-            "Train / Val / Test",
-            f"{fusion_config['training_blocks']:,} / {fusion_config['validation_blocks']:,} / {fusion_config['test_blocks']:,}"
-            if fusion_config else "446,578 / 64,241 / 64,242",
-        ),
-    ]
-    for col, (label, value) in zip(stat_cols, stat_defs):
-        display = f"{value:,}" if isinstance(value, (int, float)) else (value or "N/A")
-        col.markdown(
-            f'<div class="kpi-card"><div class="kpi-label">{label}</div><div class="kpi-value">{display}</div></div>',
-            unsafe_allow_html=True,
-        )
-
-    with st.expander("Technical Details"):
-        st.markdown("**IF-v2 Parameters**")
-        st.code(
-            "n_estimators=200, max_samples=0.5, max_features=1.0,\n"
-            "bootstrap=False, random_state=42, n_jobs=-1",
-            language="python",
-        )
-        st.markdown("**Autoencoder Architecture**")
-        st.code(
-            "Input(58) -> 32 -> 16 -> 8 (bottleneck) -> 16 -> 32 -> Output(58), "
-            "ReLU hidden, sigmoid output, MSE loss",
-            language="text",
-        )
-        if ifv2_meta and ifv2_meta.get("selected_features"):
-            st.markdown("**IF-v2 Selected Features**")
-            st.write(", ".join(ifv2_meta["selected_features"]))
-        st.markdown("**Raw Pipeline Reports**")
-        st.write("Log Collection:", dl.load_log_collection_report())
-        st.write("Parsing:", dl.load_parsing_report())
-        st.write("Feature Extraction:", dl.load_feature_extraction_report())
+    st.markdown('<div class="section-header">Data and configuration</div>', unsafe_allow_html=True)
+    info = report["data"]
+    cards = [("HDFS log lines", f"{info['log_lines']:,}"), ("Templates", info["templates"]),
+             ("Features", info["features"]),
+             ("Train / Test blocks", f"{sum(info['split']['train'].values()):,} / {sum(info['split']['test'].values()):,}")]
+    for col, (label, value) in zip(st.columns(4), cards):
+        col.markdown(f'<div class="kpi-card"><div class="kpi-label">{label}</div>'
+                     f'<div class="kpi-value">{value}</div></div>', unsafe_allow_html=True)
+    weight = report["fusion"]["if_weight"]
+    st.write(f"Fusion weights: Isolation Forest {weight:.2f}, Autoencoder {1 - weight:.2f}. "
+             f"Threshold {report['fusion']['threshold']:.3f}.")
 
 
 # ---------------------------------------------------------------------------

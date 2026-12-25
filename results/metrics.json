@@ -1,0 +1,128 @@
+{
+  "data": {
+    "log_lines": 11175629,
+    "templates": 48,
+    "blocks": 575061,
+    "features": 57,
+    "split": {
+      "calibration": {
+        "Anomaly": 6708,
+        "Normal": 44658
+      },
+      "selection": {
+        "Anomaly": 5083,
+        "Normal": 33493
+      },
+      "test": {
+        "Anomaly": 5047,
+        "Normal": 33494
+      },
+      "train": {
+        "Anomaly": 0,
+        "Normal": 446578
+      }
+    }
+  },
+  "fusion": {
+    "if_weight": 0.0,
+    "threshold": 0.978
+  },
+  "test": {
+    "isolation_forest": {
+      "accuracy": 0.956851,
+      "precision": 0.761515,
+      "recall": 0.976223,
+      "f1": 0.855605,
+      "false_positive_rate": 0.046068,
+      "precision_at_dataset_prevalence": 0.389944,
+      "confusion_matrix": [
+        [
+          31951,
+          1543
+        ],
+        [
+          120,
+          4927
+        ]
+      ],
+      "roc_auc": 0.989776,
+      "pr_auc": 0.924987
+    },
+    "autoencoder": {
+      "accuracy": 0.971174,
+      "precision": 0.830756,
+      "recall": 0.979394,
+      "f1": 0.898972,
+      "false_positive_rate": 0.030065,
+      "precision_at_dataset_prevalence": 0.495612,
+      "confusion_matrix": [
+        [
+          32487,
+          1007
+        ],
+        [
+          104,
+          4943
+        ]
+      ],
+      "roc_auc": 0.983219,
+      "pr_auc": 0.97967
+    },
+    "fusion": {
+      "accuracy": 0.994136,
+      "precision": 0.994259,
+      "recall": 0.960769,
+      "f1": 0.977227,
+      "false_positive_rate": 0.000836,
+      "precision_at_dataset_prevalence": 0.971963,
+      "confusion_matrix": [
+        [
+          33466,
+          28
+        ],
+        [
+          198,
+          4849
+        ]
+      ],
+      "roc_auc": 0.989462,
+      "pr_auc": 0.979117
+    },
+    "rule_without_ml": {
+      "accuracy": 0.996212,
+      "precision": 0.998982,
+      "recall": 0.972063,
+      "f1": 0.985338,
+      "false_positive_rate": 0.000149,
+      "precision_at_dataset_prevalence": 0.994935,
+      "confusion_matrix": [
+        [
+          33489,
+          5
+        ],
+        [
+          141,
+          4906
+        ]
+      ]
+    }
+  },
+  "severity_on_test": {
+    "CRITICAL": {
+      "alerts": 49,
+      "true_anomaly_share": 0.979592
+    },
+    "HIGH": {
+      "alerts": 195,
+      "true_anomaly_share": 1.0
+    },
+    "MEDIUM": {
+      "alerts": 732,
+      "true_anomaly_share": 0.997268
+    },
+    "LOW": {
+      "alerts": 3901,
+      "true_anomaly_share": 0.993591
+    }
+  }
+}
